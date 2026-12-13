@@ -60,16 +60,22 @@ jobs:
           for k in $(grep -oE '^[[:space:]]*ARG[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$DF" | awk '{print $2}' | sort -u); do
             if jq -e --arg k "$k" 'has($k)' "$RUNNER_TEMP/nc-vars.json" >/dev/null; then ARGS+=(--build-arg "$k=$(jq -r --arg k "$k" '.[$k]' "$RUNNER_TEMP/nc-vars.json")"); fi
           done
-          docker buildx build --load --provenance=false --sbom=false --platform linux/amd64 --secret id=ncenv,src="$RUNNER_TEMP/nc.env" "${ARGS[@]}" -t nexacloud-app:build -f "$DF" .
+          # Export straight to a legacy docker-archive via BuildKit's docker exporter.
+          # `docker save` under the containerd image store emits an OCI layout that NexaCloud rejects,
+          # so bypass the daemon's image store entirely (type=docker requires a single platform).
+          docker buildx build --provenance=false --sbom=false --platform linux/amd64 --secret id=ncenv,src="$RUNNER_TEMP/nc.env" "${ARGS[@]}" -t nexacloud-app:build -f "$DF" --output "type=docker,dest=$RUNNER_TEMP/nc-image.tar" .
           CFG=$(jq -cn --argjson n "$(cat nexacloud.json 2>/dev/null || echo null)" --argjson v "$(cat vercel.json 2>/dev/null || echo null)" '{nexacloud:$n,vercel:$v}' | base64 -w0)
           OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
           res=$(curl --fail-with-body -sS -X POST "https://app.nexaclouds.online/api/deploy/freenexanode-mi/server?image=1" -H "Authorization: Bearer $OIDC")
           id=$(echo "$res" | jq -r .deploymentId)
           echo "Sending the image to NexaCloud (deployment $id)"
-          docker save nexacloud-app:build -o "$RUNNER_TEMP/nc-image.tar"
-          echo "::notice::=== saved tar: first 12 entries ==="
+          echo "::notice::=== exported tar: first 12 entries ==="
           tar -tf "$RUNNER_TEMP/nc-image.tar" | head -12
-          if tar -tf "$RUNNER_TEMP/nc-image.tar" | grep -q '^oci-layout$'; then echo "::warning::IMAGE TAR FORMAT = OCI layout (NexaCloud may reject this)"; else echo "::notice::IMAGE TAR FORMAT = legacy docker-archive (expected by NexaCloud)"; fi
+          if tar -tf "$RUNNER_TEMP/nc-image.tar" | grep -qx 'manifest.json'; then
+            echo "::notice::IMAGE TAR FORMAT = legacy docker-archive (expected by NexaCloud)"
+          else
+            echo "::warning::IMAGE TAR FORMAT = NOT legacy (no manifest.json at root); upload may be rejected"
+          fi
           echo "::notice::=== end format check ==="
           gzip -1 -c "$RUNNER_TEMP/nc-image.tar" | curl --fail-with-body -sS -X POST -T - "$(echo "$res" | jq -r .uploadUrl)" -H "x-nc-deployment: $id" -H "x-nc-ticket: $(echo "$res" | jq -r .ticket)" -H "x-nc-config: $CFG" -H "content-type: application/gzip"
           echo
