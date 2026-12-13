@@ -75,23 +75,38 @@ jobs:
             echo "::warning::IMAGE TAR FORMAT = NOT legacy (no manifest.json at root); upload may be rejected"
           fi
           echo "::notice::=== end format check ==="
-          # NexaCloud intermittently returns 5xx (502/503) when creating a deployment.
-          # Retry with a fresh OIDC + fresh deployment (new uploadUrl/ticket) each attempt.
+          # NexaCloud may return transient 5xx or 429 (rate limit) when creating a deployment.
+          # Retry gently: honor Retry-After when present, otherwise back off 30/60/90/120s.
+          # Each attempt uses a fresh OIDC + fresh deployment (new uploadUrl/ticket).
           id=""
-          for attempt in $(seq 1 8); do
+          delays=(0 30 60 90 120)
+          for attempt in $(seq 1 5); do
+            wait=${delays[$((attempt-1))]}
+            if [ "$wait" -gt 0 ]; then
+              echo "::notice::Waiting ${wait}s before attempt $attempt/5 (rate-limit friendly)..."
+              sleep "$wait"
+            fi
             OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
-            echo "::notice::Creating NexaCloud deployment (attempt $attempt/8)"
-            if ! res=$(curl --fail-with-body -sS -X POST "https://app.nexaclouds.online/api/deploy/freenexanode-mi/server?image=1" -H "Authorization: Bearer $OIDC"); then
-              echo "::warning::Create deployment failed (transient 5xx?), retrying in 15s..."; sleep 15; continue
+            echo "::notice::Creating NexaCloud deployment (attempt $attempt/5)"
+            resp=$(curl -sS -D "$RUNNER_TEMP/nc-create-h.txt" -o "$RUNNER_TEMP/nc-create-b.txt" -w '%{http_code}' -X POST "https://app.nexaclouds.online/api/deploy/freenexanode-mi/server?image=1" -H "Authorization: Bearer $OIDC")
+            code="$resp"; res=$(cat "$RUNNER_TEMP/nc-create-b.txt")
+            if [ "$code" -ge 400 ]; then
+              ra=$(awk 'tolower($1)=="retry-after:" {gsub(/\r/,"",$2); print $2}' "$RUNNER_TEMP/nc-create-h.txt")
+              echo "::warning::Create deployment returned HTTP $code: $res"
+              if [ -n "$ra" ] && [ "$ra" -le 300 ] 2>/dev/null; then
+                echo "::notice::Server says Retry-After=${ra}s; sleeping accordingly"
+                sleep "$ra"
+              fi
+              continue
             fi
             id=$(echo "$res" | jq -r .deploymentId)
             echo "Sending the image to NexaCloud (deployment $id)"
             if gzip -1 -c "$RUNNER_TEMP/nc-image.tar" | curl --fail-with-body -sS -X POST -T - "$(echo "$res" | jq -r .uploadUrl)" -H "x-nc-deployment: $id" -H "x-nc-ticket: $(echo "$res" | jq -r .ticket)" -H "x-nc-config: $CFG" -H "content-type: application/gzip"; then
               echo; break
             fi
-            echo "::warning::Image upload failed (transient 5xx?), retrying in 15s..."; sleep 15
+            echo "::warning::Image upload failed, will retry with a fresh deployment"
           done
-          if [ -z "$id" ]; then echo "::error::Could not create a NexaCloud deployment after 8 attempts"; exit 1; fi
+          if [ -z "$id" ]; then echo "::error::Could not create a NexaCloud deployment after 5 attempts"; exit 1; fi
           echo
           for i in $(seq 1 60); do
             sleep 5
