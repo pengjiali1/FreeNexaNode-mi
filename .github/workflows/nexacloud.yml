@@ -60,10 +60,12 @@ jobs:
           for k in $(grep -oE '^[[:space:]]*ARG[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$DF" | awk '{print $2}' | sort -u); do
             if jq -e --arg k "$k" 'has($k)' "$RUNNER_TEMP/nc-vars.json" >/dev/null; then ARGS+=(--build-arg "$k=$(jq -r --arg k "$k" '.[$k]' "$RUNNER_TEMP/nc-vars.json")"); fi
           done
-          # Export straight to a legacy docker-archive via BuildKit's docker exporter.
-          # `docker save` under the containerd image store emits an OCI layout that NexaCloud rejects,
-          # so bypass the daemon's image store entirely (type=docker requires a single platform).
-          docker buildx build --provenance=false --sbom=false --platform linux/amd64 --secret id=ncenv,src="$RUNNER_TEMP/nc.env" "${ARGS[@]}" -t nexacloud-app:build -f "$DF" --output "type=docker,dest=$RUNNER_TEMP/nc-image.tar" .
+          # The default "docker" driver does not support the `type=docker` exporter, and
+          # `docker save` under the containerd image store emits an OCI layout that NexaCloud
+          # rejects ("Could not load the image"). Use an isolated docker-container builder
+          # and export a legacy docker-archive directly with BuildKit's docker exporter.
+          docker buildx create --name nc-builder --driver docker-container --use >/dev/null 2>&1 || true
+          docker buildx build --builder nc-builder --provenance=false --sbom=false --platform linux/amd64 --secret id=ncenv,src="$RUNNER_TEMP/nc.env" "${ARGS[@]}" -t nexacloud-app:build -f "$DF" --output "type=docker,dest=$RUNNER_TEMP/nc-image.tar" .
           CFG=$(jq -cn --argjson n "$(cat nexacloud.json 2>/dev/null || echo null)" --argjson v "$(cat vercel.json 2>/dev/null || echo null)" '{nexacloud:$n,vercel:$v}' | base64 -w0)
           OIDC=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.nexaclouds.online" | jq -r .value)
           res=$(curl --fail-with-body -sS -X POST "https://app.nexaclouds.online/api/deploy/freenexanode-mi/server?image=1" -H "Authorization: Bearer $OIDC")
